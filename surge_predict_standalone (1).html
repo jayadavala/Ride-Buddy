@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Fare Predict — Prototype</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;700&display=swap');
+  body { margin:0; background:#05070D; font-family:'Inter',sans-serif; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/plain" id="app-source">
+const { useState, useEffect, useRef, useCallback } = React;
+
+const C = {
+  bg:"#0B1120", surface:"#141B2E", surfaceRaised:"#1B2438", border:"#26304A",
+  textPrimary:"#F5F7FA", textMuted:"#8B93A7",
+  surge:"#FF6B35", surgeDim:"#3A2618", drop:"#2DD4A7", dropDim:"#123128",
+  danger:"#EF4565", dangerDim:"#331420",
+};
+
+const IDLE_TRIGGER_MS = 9000;
+const PREDICTING_MS = 1800;
+const WAIT_FOR_DROP_MS = 9000;
+const NOTIF_TIMEOUT_MS = 8000;
+const REAL_PREDICTED_WAIT_LABEL = "~18 min";
+const REAL_NOTIF_TIMEOUT_LABEL = "2 min";
+
+// ---- minimal inline icons (no external icon library needed) ----
+const Icon = ({ children, size = 16, color = "currentColor" }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">{children}</svg>
+);
+const IconMapPin = (p) => <Icon {...p}><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="3"/></Icon>;
+const IconNav = (p) => <Icon {...p}><path d="M3 11l18-8-8 18-2-8-8-2Z"/></Icon>;
+const IconBell = (p) => <Icon {...p}><path d="M6 8a6 6 0 1 1 12 0c0 4 2 5 2 6H4c0-1 2-2 2-6"/><path d="M10 21a2 2 0 0 0 4 0"/></Icon>;
+const IconCheck = (p) => <Icon {...p}><path d="M20 6 9 17l-5-5"/></Icon>;
+const IconX = (p) => <Icon {...p}><path d="M18 6 6 18"/><path d="M6 6l12 12"/></Icon>;
+const IconClock = (p) => <Icon {...p}><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></Icon>;
+const IconZap = (p) => <Icon {...p}><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8Z"/></Icon>;
+const IconTrendDown = (p) => <Icon {...p}><path d="M22 17 13.5 8.5 8.5 13.5 2 7"/><path d="M16 17h6v-6"/></Icon>;
+const IconArrowLeft = (p) => <Icon {...p}><path d="M19 12H5"/><path d="M12 19l-7-7 7-7"/></Icon>;
+
+function useCountdown(totalMs, running, onComplete){
+  const [remaining, setRemaining] = useState(totalMs);
+  const startRef = useRef(null); const rafRef = useRef(null);
+  useEffect(() => {
+    if(!running){ setRemaining(totalMs); startRef.current=null; if(rafRef.current) cancelAnimationFrame(rafRef.current); return; }
+    startRef.current = performance.now();
+    const tick = (now) => {
+      const elapsed = now - startRef.current;
+      const left = Math.max(0, totalMs - elapsed);
+      setRemaining(left);
+      if(left <= 0){ onComplete && onComplete(); return; }
+      rafRef.current = requestAnimationFrame(tick);
+    };
+    rafRef.current = requestAnimationFrame(tick);
+    return () => rafRef.current && cancelAnimationFrame(rafRef.current);
+  }, [running, totalMs]);
+  return remaining;
+}
+
+function Badge({ children, tone="muted" }){
+  const tones = { muted:{bg:C.surfaceRaised,fg:C.textMuted}, surge:{bg:C.surgeDim,fg:C.surge}, drop:{bg:C.dropDim,fg:C.drop} };
+  const t = tones[tone];
+  return <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium" style={{backgroundColor:t.bg,color:t.fg}}>{children}</span>;
+}
+function PulseRing({ tone }){
+  const color = tone==="surge" ? C.surge : C.drop;
+  return (
+    <div className="relative w-16 h-16 flex items-center justify-center shrink-0">
+      <span className="absolute inline-flex h-full w-full rounded-full opacity-30 animate-ping" style={{backgroundColor:color}}/>
+      <span className="relative inline-flex rounded-full h-10 w-10 items-center justify-center" style={{backgroundColor:color}}>
+        <IconNav size={18} color={C.bg} />
+      </span>
+    </div>
+  );
+}
+function PrimaryButton({ children, onClick, tone="drop", icon:IconC }){
+  const bg = tone==="drop" ? C.drop : tone==="danger" ? C.danger : C.surge;
+  return (
+    <button onClick={onClick} className="w-full flex items-center justify-center gap-2 py-3.5 rounded-xl font-semibold text-sm active:scale-[0.98]" style={{backgroundColor:bg,color:"#0B1120"}}>
+      {IconC && <IconC size={16} />}{children}
+    </button>
+  );
+}
+function GhostButton({ children, onClick, tone="muted" }){
+  const fg = tone==="danger" ? C.danger : C.textMuted;
+  return <button onClick={onClick} className="w-full py-3 rounded-xl font-medium text-sm border" style={{borderColor:C.border,color:fg}}>{children}</button>;
+}
+function Screen({ children }){ return <div className="flex flex-col h-full px-5 pt-6 pb-5">{children}</div>; }
+function Header({ title, onBack }){
+  return (
+    <div className="flex items-center gap-3 mb-6">
+      {onBack && <button onClick={onBack} style={{color:C.textMuted}}><IconArrowLeft size={20}/></button>}
+      <h1 className="text-lg font-semibold" style={{color:C.textPrimary,fontFamily:"Space Grotesk, sans-serif"}}>{title}</h1>
+    </div>
+  );
+}
+
+function InputScreen({ onQuote }){
+  const [pickup, setPickup] = useState("Domain, Austin");
+  const [drop, setDrop] = useState("Downtown Austin");
+  return (
+    <Screen>
+      <div className="mb-8">
+        <div className="text-xs font-medium tracking-wide uppercase mb-1" style={{color:C.textMuted}}>Fare Predict</div>
+        <h1 className="text-2xl font-semibold leading-tight" style={{color:C.textPrimary,fontFamily:"Space Grotesk, sans-serif"}}>Where to?</h1>
+      </div>
+      <div className="flex flex-col gap-3 mb-auto">
+        <div className="flex items-center gap-3 px-4 py-3.5 rounded-xl border" style={{backgroundColor:C.surface,borderColor:C.border}}>
+          <span className="w-2 h-2 rounded-full shrink-0" style={{backgroundColor:C.drop}}/>
+          <input value={pickup} onChange={e=>setPickup(e.target.value)} className="bg-transparent outline-none w-full text-sm" style={{color:C.textPrimary}} placeholder="Pickup location"/>
+        </div>
+        <div className="flex items-center gap-3 px-4 py-3.5 rounded-xl border" style={{backgroundColor:C.surface,borderColor:C.border}}>
+          <IconMapPin size={12} color={C.surge} />
+          <input value={drop} onChange={e=>setDrop(e.target.value)} className="bg-transparent outline-none w-full text-sm" style={{color:C.textPrimary}} placeholder="Drop-off location"/>
+        </div>
+      </div>
+      <PrimaryButton onClick={()=>onQuote(pickup,drop)} tone="drop">Get fare</PrimaryButton>
+    </Screen>
+  );
+}
+
+function QuoteScreen({ pickup, drop, onIdleTrigger, onExitTrigger, onBookSurge, onBack }){
+  useEffect(() => { const t = setTimeout(onIdleTrigger, IDLE_TRIGGER_MS); return () => clearTimeout(t); }, []);
+  const idleRemaining = useCountdown(IDLE_TRIGGER_MS, true, () => {});
+  return (
+    <Screen>
+      <Header title="Your fare" onBack={onBack} />
+      <div className="rounded-2xl p-5 mb-4 border" style={{backgroundColor:C.surface,borderColor:C.border}}>
+        <div className="flex items-start justify-between mb-4">
+          <div>
+            <div className="text-xs mb-1" style={{color:C.textMuted}}>{pickup} → {drop}</div>
+            <div className="text-4xl font-bold tracking-tight" style={{color:C.textPrimary,fontFamily:"JetBrains Mono, monospace"}}>$34.80</div>
+          </div>
+          <Badge tone="surge"><IconZap size={12}/> 2.1x surge</Badge>
+        </div>
+        <div className="rounded-xl p-3.5 flex gap-3 items-start" style={{backgroundColor:C.surgeDim}}>
+          <IconTrendDown size={16} color={C.surge} />
+          <div className="text-xs leading-relaxed" style={{color:C.textPrimary}}>
+            <span className="font-semibold">Why the surge: </span>
+            High demand near Domain after an event let out, and fewer drivers are active in this zone right now.
+          </div>
+        </div>
+      </div>
+      <div className="mb-auto flex flex-col gap-2.5">
+        <PrimaryButton tone="surge" onClick={()=>onBookSurge(34.8)}>Confirm ride at $34.80</PrimaryButton>
+        <GhostButton onClick={onExitTrigger}>Test: simulate leaving app</GhostButton>
+      </div>
+      <div className="flex items-center gap-2 text-xs" style={{color:C.textMuted}}>
+        <IconClock size={12}/> Watching for a better window — {Math.ceil(idleRemaining/1000)}s
+      </div>
+    </Screen>
+  );
+}
+
+function PredictingScreen(){
+  return (
+    <Screen>
+      <div className="flex flex-col items-center justify-center h-full gap-5">
+        <PulseRing tone="surge" />
+        <div className="text-center">
+          <div className="text-base font-semibold mb-1" style={{color:C.textPrimary,fontFamily:"Space Grotesk, sans-serif"}}>Reading the surge pattern</div>
+          <div className="text-xs" style={{color:C.textMuted}}>Comparing driver supply, nearby demand, and recent trends for this zone</div>
+        </div>
+      </div>
+    </Screen>
+  );
+}
+
+function PredictionOfferScreen({ onOptIn, onDecline }){
+  return (
+    <Screen>
+      <Header title="Fare should drop" />
+      <div className="rounded-2xl p-5 mb-5 border" style={{backgroundColor:C.surface,borderColor:C.border}}>
+        <div className="flex items-center gap-4 mb-4">
+          <PulseRing tone="drop" />
+          <div>
+            <div className="text-xs mb-1" style={{color:C.textMuted}}>Predicted normal fare</div>
+            <div className="text-3xl font-bold" style={{color:C.drop,fontFamily:"JetBrains Mono, monospace"}}>~$17.40</div>
+          </div>
+        </div>
+        <div className="flex items-center gap-2 text-xs mb-1" style={{color:C.textPrimary}}>
+          <IconClock size={12} color={C.textMuted}/> Expected in {REAL_PREDICTED_WAIT_LABEL} · 78% confidence
+        </div>
+        <div className="text-xs leading-relaxed mt-3" style={{color:C.textMuted}}>
+          More drivers are moving toward this zone. If you can wait, we'll watch the price and get you a ride the moment it drops — no need to keep checking the app.
+        </div>
+      </div>
+      <div className="mb-auto" />
+      <div className="flex flex-col gap-2.5">
+        <PrimaryButton tone="drop" icon={IconBell} onClick={onOptIn}>Notify me & arrange ride</PrimaryButton>
+        <GhostButton onClick={onDecline}>Just book at $34.80</GhostButton>
+      </div>
+    </Screen>
+  );
+}
+
+function WaitingScreen({ onDropReady }){
+  const remaining = useCountdown(WAIT_FOR_DROP_MS, true, onDropReady);
+  const pct = 100 - (remaining/WAIT_FOR_DROP_MS)*100;
+  return (
+    <Screen>
+      <Header title="Watching the price" />
+      <div className="flex flex-col items-center justify-center flex-1 gap-6">
+        <div className="relative w-40 h-40">
+          <svg viewBox="0 0 100 100" className="w-full h-full -rotate-90">
+            <circle cx="50" cy="50" r="44" fill="none" stroke={C.surfaceRaised} strokeWidth="6" />
+            <circle cx="50" cy="50" r="44" fill="none" stroke={C.drop} strokeWidth="6" strokeLinecap="round"
+              strokeDasharray={2*Math.PI*44} strokeDashoffset={2*Math.PI*44*(1-pct/100)}
+              style={{transition:"stroke-dashoffset 0.1s linear"}} />
+          </svg>
+          <div className="absolute inset-0 flex flex-col items-center justify-center">
+            <IconTrendDown size={22} color={C.drop} />
+            <div className="text-xs mt-1" style={{color:C.textMuted}}>tracking</div>
+          </div>
+        </div>
+        <div className="text-center px-6">
+          <div className="text-sm font-semibold mb-1" style={{color:C.textPrimary,fontFamily:"Space Grotesk, sans-serif"}}>You're set — go about your day</div>
+          <div className="text-xs" style={{color:C.textMuted}}>We'll send a notification the instant the fare normalizes</div>
+        </div>
+      </div>
+      <Badge tone="muted"><IconClock size={11}/> Demo sped up ~120x for this walkthrough</Badge>
+    </Screen>
+  );
+}
+
+function NotificationScreen({ onApprove, onReject, onIgnoreTimeout }){
+  const remaining = useCountdown(NOTIF_TIMEOUT_MS, true, onIgnoreTimeout);
+  const secondsLeft = Math.ceil(remaining/1000);
+  return (
+    <Screen>
+      <div className="flex-1 flex flex-col justify-end pb-4">
+        <div className="rounded-2xl p-4 border shadow-2xl" style={{backgroundColor:C.surfaceRaised,borderColor:C.border}}>
+          <div className="flex items-center gap-2 mb-3">
+            <IconBell size={14} color={C.drop} />
+            <span className="text-xs font-semibold" style={{color:C.drop}}>Fare Predict</span>
+            <span className="text-xs ml-auto" style={{color:C.textMuted}}>now</span>
+          </div>
+          <div className="text-sm font-semibold mb-1" style={{color:C.textPrimary}}>Price dropped — ride ready</div>
+          <div className="text-xs mb-4" style={{color:C.textMuted}}>Domain → Downtown Austin, now $16.90 (was $34.80). Confirm within {secondsLeft}s or it's released.</div>
+          <div className="h-1 rounded-full mb-4 overflow-hidden" style={{backgroundColor:C.border}}>
+            <div className="h-full" style={{width:`${(remaining/NOTIF_TIMEOUT_MS)*100}%`,backgroundColor:C.drop,transition:"width 0.1s linear"}} />
+          </div>
+          <div className="flex gap-2">
+            <button onClick={onReject} className="flex-1 flex items-center justify-center gap-1.5 py-2.5 rounded-lg text-xs font-medium border" style={{borderColor:C.border,color:C.textMuted}}><IconX size={13}/> Reject</button>
+            <button onClick={onApprove} className="flex-1 flex items-center justify-center gap-1.5 py-2.5 rounded-lg text-xs font-semibold" style={{backgroundColor:C.drop,color:C.bg}}><IconCheck size={13}/> Approve</button>
+          </div>
+        </div>
+      </div>
+      <div className="text-center text-xs" style={{color:C.textMuted}}>Auto-cancels if ignored · demo timeout stands in for {REAL_NOTIF_TIMEOUT_LABEL}</div>
+    </Screen>
+  );
+}
+
+function ConfirmedScreen({ onReset, context }){
+  const { price, source } = context || { price:16.9, source:"drop" };
+  const bookedAtSurge = source === "surge";
+  const savings = bookedAtSurge ? 0 : 34.8 - price;
+  return (
+    <Screen>
+      <div className="flex flex-col items-center justify-center flex-1 gap-4 text-center">
+        <div className="w-16 h-16 rounded-full flex items-center justify-center" style={{backgroundColor: bookedAtSurge ? C.surgeDim : C.dropDim}}>
+          <IconCheck size={28} color={bookedAtSurge ? C.surge : C.drop} />
+        </div>
+        <div>
+          <div className="text-lg font-semibold mb-1" style={{color:C.textPrimary,fontFamily:"Space Grotesk, sans-serif"}}>Ride confirmed</div>
+          <div className="text-xs" style={{color:C.textMuted}}>${price.toFixed(2)} · Driver assigned · Arriving in 4 min</div>
+        </div>
+        {bookedAtSurge ? (
+          <Badge tone="surge"><IconZap size={12}/> Booked at surge price</Badge>
+        ) : (
+          <div className="text-xs mt-2 px-4 py-2 rounded-full" style={{backgroundColor:C.surfaceRaised,color:C.textMuted}}>
+            You saved ${savings.toFixed(2)} vs. the original surge fare
+          </div>
+        )}
+      </div>
+      <GhostButton onClick={onReset}>Restart demo</GhostButton>
+    </Screen>
+  );
+}
+
+function CancelledScreen({ reason, onReset }){
+  const label = reason === "ignored" ? "The offer wasn't confirmed in time, so it was released back." : "You rejected the ride, so nothing was booked.";
+  return (
+    <Screen>
+      <div className="flex flex-col items-center justify-center flex-1 gap-4 text-center">
+        <div className="w-16 h-16 rounded-full flex items-center justify-center" style={{backgroundColor:C.dangerDim}}>
+          <IconX size={28} color={C.danger} />
+        </div>
+        <div>
+          <div className="text-lg font-semibold mb-1" style={{color:C.textPrimary,fontFamily:"Space Grotesk, sans-serif"}}>Offer cancelled</div>
+          <div className="text-xs max-w-[220px]" style={{color:C.textMuted}}>{label}</div>
+        </div>
+      </div>
+      <GhostButton onClick={onReset}>Restart demo</GhostButton>
+    </Screen>
+  );
+}
+
+function ExitInterceptScreen({ onOptIn, onLeaveAnyway }){
+  return (
+    <Screen>
+      <div className="flex-1 flex flex-col items-center justify-center text-center gap-4">
+        <Badge tone="surge"><IconZap size={12}/> Leaving with surge active</Badge>
+        <div>
+          <div className="text-lg font-semibold mb-1" style={{color:C.textPrimary,fontFamily:"Space Grotesk, sans-serif"}}>Want us to watch the price instead?</div>
+          <div className="text-xs max-w-[240px] mx-auto" style={{color:C.textMuted}}>We noticed you're stepping away. We can notify you the moment the fare drops, so you don't have to keep checking.</div>
+        </div>
+      </div>
+      <div className="flex flex-col gap-2.5">
+        <PrimaryButton tone="drop" icon={IconBell} onClick={onOptIn}>Yes, notify me</PrimaryButton>
+        <GhostButton onClick={onLeaveAnyway} tone="danger">No thanks, leave app</GhostButton>
+      </div>
+    </Screen>
+  );
+}
+
+function DelayedTransition({ delayMs, onDone, children }){
+  useEffect(() => { const t = setTimeout(onDone, delayMs); return () => clearTimeout(t); }, []);
+  return children;
+}
+
+function App(){
+  const [step, setStep] = useState("input");
+  const [route, setRoute] = useState({ pickup:"", drop:"" });
+  const [cancelReason, setCancelReason] = useState(null);
+  const [bookingContext, setBookingContext] = useState(null);
+
+  const reset = useCallback(() => { setStep("input"); setCancelReason(null); setBookingContext(null); }, []);
+
+  useEffect(() => {
+    if(step !== "quote") return;
+    const handleVisibility = () => { if(document.hidden) setStep("exitIntercept"); };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => document.removeEventListener("visibilitychange", handleVisibility);
+  }, [step]);
+
+  return (
+    <div className="w-full h-screen flex items-center justify-center p-6" style={{backgroundColor:"#05070D"}}>
+      <div className="w-full rounded-[2.25rem] overflow-hidden border relative" style={{maxWidth:380,height:720,backgroundColor:C.bg,borderColor:"#1E2740",boxShadow:"0 30px 80px -20px rgba(0,0,0,0.7)"}}>
+        {step === "input" && <InputScreen onQuote={(pickup,drop) => { setRoute({pickup,drop}); setStep("quote"); }} />}
+        {step === "quote" && (
+          <QuoteScreen pickup={route.pickup || "Pickup"} drop={route.drop || "Drop-off"}
+            onBack={() => setStep("input")}
+            onIdleTrigger={() => setStep("predicting")}
+            onExitTrigger={() => setStep("exitIntercept")}
+            onBookSurge={(price) => { setBookingContext({price, source:"surge"}); setStep("confirmed"); }} />
+        )}
+        {step === "exitIntercept" && <ExitInterceptScreen onOptIn={() => setStep("predicting")} onLeaveAnyway={() => setStep("input")} />}
+        {step === "predicting" && <DelayedTransition delayMs={PREDICTING_MS} onDone={() => setStep("offer")}><PredictingScreen/></DelayedTransition>}
+        {step === "offer" && (
+          <PredictionOfferScreen onOptIn={() => setStep("waiting")}
+            onDecline={() => { setBookingContext({price:34.8, source:"surge"}); setStep("confirmed"); }} />
+        )}
+        {step === "waiting" && <WaitingScreen onDropReady={() => setStep("notified")} />}
+        {step === "notified" && (
+          <NotificationScreen
+            onApprove={() => { setBookingContext({price:16.9, source:"drop"}); setStep("confirmed"); }}
+            onReject={() => { setCancelReason("rejected"); setStep("cancelled"); }}
+            onIgnoreTimeout={() => { setCancelReason("ignored"); setStep("cancelled"); }} />
+        )}
+        {step === "confirmed" && <ConfirmedScreen onReset={reset} context={bookingContext} />}
+        {step === "cancelled" && <CancelledScreen reason={cancelReason} onReset={reset} />}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+<script>
+  // Compile the JSX above using the classic runtime explicitly (React.createElement),
+  // matching the plain UMD React/ReactDOM globals loaded via <script src>.
+  // Babel's auto-scan of type="text/babel" can default to the newer "automatic"
+  // runtime, which expects an ES module import that plain <script> tags can't
+  // resolve — that failure is silent, producing a blank page with no error.
+  var src = document.getElementById("app-source").textContent;
+  var compiled = Babel.transform(src, {
+    presets: [["react", { runtime: "classic" }]],
+  }).code;
+  var runner = document.createElement("script");
+  runner.text = compiled;
+  document.body.appendChild(runner);
+</script>
+</body>
+</html>
